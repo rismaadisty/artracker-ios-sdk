@@ -24,6 +24,7 @@ public final class ReplayEngine: @unchecked Sendable {
     private var clock: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     private let frameCountLock = NSLock()
     private var _capturedFrameCount: Int = 0
+    private var lastObservedSessionId: String? = nil
     #endif
 
     private var pendingDebounceWorkItem: DispatchWorkItem?
@@ -188,7 +189,19 @@ public final class ReplayEngine: @unchecked Sendable {
     }
 
     public func flush(completion: (@Sendable () -> Void)? = nil) {
+        #if canImport(UIKit)
+        Task { @MainActor [weak self] in
+            if let capturer = self?.screenCapturer {
+                capturer.flushPendingEncodes {
+                    self?.chunkManager?.flush(completion: completion)
+                }
+            } else {
+                self?.chunkManager?.flush(completion: completion)
+            }
+        }
+        #else
         chunkManager?.flush(completion: completion)
+        #endif
     }
 
     #if canImport(UIKit)
@@ -316,7 +329,7 @@ public final class ReplayEngine: @unchecked Sendable {
             scheduleNextTransition()
         }
 
-        let shouldForce = (kind == .manual || kind == .screen)
+        let shouldForce = (kind == .manual || kind == .screen || kind == .error)
 
         if delayMs == 0 {
             // Synchronous execution for manual trigger
@@ -423,13 +436,22 @@ public final class ReplayEngine: @unchecked Sendable {
         transitionWorkItem = nil
         pendingTriggerWorkItem?.cancel()
         pendingTriggerWorkItem = nil
-        chunkManager?.flush()
-        chunkManager?.pauseFlushTimer()
+
+        let cm = self.chunkManager
+        cm?.pauseFlushTimer()
+        if let capturer = self.screenCapturer {
+            capturer.flushPendingEncodes {
+                cm?.flush()
+            }
+        } else {
+            cm?.flush()
+        }
     }
 
     @MainActor
     private func handleDidBecomeActive() {
         SessionManager.shared.onForeground()
+        self.lastObservedSessionId = SessionManager.shared.sessionId
         let nowMs = clock()
         governor?.onUserInput(nowMs: nowMs)
         applyGovernorState(now: nowMs)
@@ -440,7 +462,12 @@ public final class ReplayEngine: @unchecked Sendable {
 
     @MainActor
     private func handleUserTouchDown(nowMs: Int64) {
-        if let governor = self.governor, governor.onUserInput(nowMs: nowMs) {
+        let currentSess = SessionManager.shared.sessionId
+        let sessionRotated = (self.lastObservedSessionId != nil && self.lastObservedSessionId != currentSess)
+        self.lastObservedSessionId = currentSess
+
+        let governorWoke = self.governor?.onUserInput(nowMs: nowMs) ?? false
+        if governorWoke || sessionRotated {
             self.screenCapturer?.captureImmediate(triggerReason: "wake", force: true)
             self.chunkManager?.resumeFlushTimer()
         }
@@ -453,17 +480,8 @@ public final class ReplayEngine: @unchecked Sendable {
             guard let self = self else { return }
 
             let nowMs = self.clock()
-            let touch = ScreenTouchPoint(
-                ts: nowMs,
-                x: Double(point.x),
-                y: Double(point.y),
-                kind: kind
-            )
-            self.chunkManager?.appendScreenTouch(touch)
-            if isRageTap {
-                self.chunkManager?.markRageClick()
-            }
 
+            // Run user touch down first to wake governor / capture before touch point queues
             if kind == "down" {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
@@ -474,6 +492,17 @@ public final class ReplayEngine: @unchecked Sendable {
                         self?.handleUserTouchDown(nowMs: nowMs)
                     }
                 }
+            }
+
+            let touch = ScreenTouchPoint(
+                ts: nowMs,
+                x: Double(point.x),
+                y: Double(point.y),
+                kind: kind
+            )
+            self.chunkManager?.appendScreenTouch(touch)
+            if isRageTap {
+                self.chunkManager?.markRageClick()
             }
 
             if kind == "down" || kind == "up" {

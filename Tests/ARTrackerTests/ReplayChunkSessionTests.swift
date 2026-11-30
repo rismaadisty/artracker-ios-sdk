@@ -478,4 +478,62 @@ final class ReplayChunkSessionTests: XCTestCase {
 
         XCTAssertEqual(stubUploader.requestedSessionIds, ["ses_first", "ses_second"])
     }
+
+    func testTouchOnlyChunkIncludesFallbackFrameSoFramesIsNeverEmpty() throws {
+        final class CapturingChunkUploader: ReplayUploading, @unchecked Sendable {
+            private let lock = NSLock()
+            var uploadedPayloads: [ScreenChunkPayload] = []
+
+            func fetchReplayConfig(completion: @escaping @Sendable (Result<ReplayRemoteConfig, Error>) -> Void) {
+                completion(.success(ReplayRemoteConfig(screenshotEnabled: true, maxFps: 2.0)))
+            }
+            func requestChunkUrl(
+                sessionId: String, chunkSeq: Int, sizeBytes: Int, userId: String?,
+                environment: String, startTime: String, format: String,
+                completion: @escaping @Sendable (Result<(uploadUrl: URL, objectKey: String), Error>) -> Void
+            ) {
+                completion(.success((URL(string: "https://example.com/upload")!, "key_\(chunkSeq)")))
+            }
+            func uploadGzipData(uploadUrl: URL, gzipData: Data, completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+                if let raw = try? Gzip.decompress(data: gzipData),
+                   let payload = try? JSONDecoder().decode(ScreenChunkPayload.self, from: raw) {
+                    lock.withLock { uploadedPayloads.append(payload) }
+                }
+                completion(.success(()))
+            }
+            func acknowledgeChunk(
+                sessionId: String, chunkSeq: Int, sizeBytes: Int, durationMs: Double,
+                eventCount: Int, hasError: Bool, hasRageClick: Bool,
+                completion: @escaping @Sendable (Result<Void, Error>) -> Void
+            ) {
+                completion(.success(()))
+            }
+        }
+
+        let spy = CapturingChunkUploader()
+        let queue = ReplayDiskQueue(customDirectory: tempDir)
+        let manager = ReplayChunkManager(
+            uploader: spy,
+            environment: "test",
+            diskQueue: queue,
+            sessionIdProvider: { "ses_touch_only" }
+        )
+
+        // Chunk 0: Has initial frame
+        manager.appendScreenFrame(makeSampleFrame(ts: 1000))
+        flushAndWait(manager)
+        XCTAssertEqual(spy.uploadedPayloads.count, 1)
+        XCTAssertEqual(spy.uploadedPayloads[0].frames.count, 1)
+
+        // Chunk 1: Only touches (screen was static so no new frame was captured)
+        manager.appendScreenTouch(ScreenTouchPoint(ts: 2000, x: 50, y: 50, kind: "down"))
+        manager.appendScreenTouch(ScreenTouchPoint(ts: 2100, x: 50, y: 50, kind: "up"))
+        flushAndWait(manager)
+
+        XCTAssertEqual(spy.uploadedPayloads.count, 2)
+        let chunk1 = spy.uploadedPayloads[1]
+        XCTAssertEqual(chunk1.touches.count, 2)
+        XCTAssertEqual(chunk1.frames.count, 1, "Touch-only chunk must fallback to lastKnownFrame so frames is never empty")
+        XCTAssertEqual(chunk1.frames[0].ts, 2000, "Fallback frame must align with touch ts")
+    }
 }

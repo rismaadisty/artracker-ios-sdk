@@ -20,8 +20,11 @@ public final class ScreenCapturer {
     private var slowCaptureCount: Int = 0
     private var lastSlowCaptureUptime: TimeInterval = 0
 
-    // Duplicate suppression
+    // Duplicate suppression & Periodic Keyframe Heartbeat
     private var lastFrameHash: UInt32?
+    public var keyframeInterval: TimeInterval = 30.0
+    private var lastCapturedUptime: TimeInterval = 0
+    internal var uptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     // Keyboard tracking
     private var keyboardFrame: CGRect?
@@ -46,6 +49,11 @@ public final class ScreenCapturer {
     }
     internal func flushEncodeQueueForTesting() {
         encodeQueue.sync {}
+    }
+    public func flushPendingEncodes(completion: @escaping @Sendable () -> Void) {
+        encodeQueue.async {
+            completion()
+        }
     }
 
     // Background worker for JPEG compression + base64 encoding
@@ -121,7 +129,7 @@ public final class ScreenCapturer {
         if force {
             lastFrameHash = nil
         }
-        performCapture()
+        performCapture(isPeriodic: false)
     }
 
     // MARK: - Lifecycle & Notifications
@@ -207,7 +215,7 @@ public final class ScreenCapturer {
         isPaused = false
         lastFrameHash = nil
         restartTimer()
-        performCapture()
+        performCapture(isPeriodic: false)
     }
 
     private func restartTimer() {
@@ -226,7 +234,8 @@ public final class ScreenCapturer {
         newTimer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs))
         newTimer.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
-                self?.performCapture()
+                guard !SessionManager.shared.isExpired else { return }
+                self?.performCapture(isPeriodic: true)
             }
         }
         newTimer.resume()
@@ -235,7 +244,7 @@ public final class ScreenCapturer {
 
     // MARK: - Capture Core
 
-    private func performCapture() {
+    private func performCapture(isPeriodic: Bool = false) {
         // Strict GPU & Background Guard: prevent 0xbaadca11 termination
         guard isAppActive() else {
             return
@@ -326,14 +335,18 @@ public final class ScreenCapturer {
         let captureElapsed = CFAbsoluteTimeGetCurrent() - startTime
         handleWatchdog(captureElapsed: captureElapsed)
 
+        let currentUptime = uptimeProvider()
+        let isHeartbeatDue = isPeriodic && (currentUptime - lastCapturedUptime >= keyframeInterval)
+
         // Duplicate suppression: 64x64 CRC
         if let frameHash = compute64x64Hash(image: capturedImage) {
-            if frameHash == self.lastFrameHash {
-                // Duplicate frame detected: skip encoding
+            if frameHash == self.lastFrameHash && !isHeartbeatDue {
+                // Duplicate frame detected and heartbeat not due: skip encoding
                 return
             }
             self.lastFrameHash = frameHash
         }
+        self.lastCapturedUptime = currentUptime
 
         // Package frame metadata
         let ts = Int64(Date().timeIntervalSince1970 * 1000)

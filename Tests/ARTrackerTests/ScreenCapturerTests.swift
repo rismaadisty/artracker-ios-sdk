@@ -319,5 +319,49 @@ final class ScreenCapturerTests: XCTestCase {
         XCTAssertGreaterThan(image.size.width, 0)
         XCTAssertGreaterThan(image.size.height, 0)
     }
+
+    @MainActor
+    func testPeriodicHeartbeatCapturesAfterKeyframeIntervalEvenWhenScreenIsStatic() {
+        var simulatedUptime: TimeInterval = 100.0
+        let capturer = ScreenCapturer(quality: .standard, fps: 2.0)
+        let window = createTestWindow()
+        capturer.isAppActive = { true }
+        capturer.windowProvider = { [window] }
+        capturer.uptimeProvider = { simulatedUptime }
+        capturer.keyframeInterval = 30.0
+
+        var capturedFrames: [ScreenFramePayload] = []
+        capturer.onFrameCaptured = { frame in
+            capturedFrames.append(frame)
+        }
+
+        capturer.start()
+        capturer.setPeriodicFps(nil) // Manual test invocation
+
+        // Frame 1: Initial capture
+        capturer.captureImmediate(triggerReason: "start", force: true)
+        capturer.flushEncodeQueueForTesting()
+        XCTAssertEqual(capturedFrames.count, 1)
+
+        // Frame 2 at +10s (static screen, not periodic): suppressed
+        simulatedUptime += 10.0
+        capturer.captureImmediate(triggerReason: "touch", force: false)
+        capturer.flushEncodeQueueForTesting()
+        XCTAssertEqual(capturedFrames.count, 1)
+
+        // Frame 3 at +31s: past 30s keyframeInterval, timer ticks
+        simulatedUptime += 21.0 // total +31s
+        capturer.setPeriodicFps(2.0)
+        // Give runloop tick to allow timer handler execution
+        let exp = expectation(description: "Heartbeat timer capture")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1.5)
+        capturer.flushEncodeQueueForTesting()
+        capturer.stop()
+
+        XCTAssertGreaterThanOrEqual(capturedFrames.count, 2, "Heartbeat keyframe must be emitted after 30s static idle")
+    }
 }
 #endif

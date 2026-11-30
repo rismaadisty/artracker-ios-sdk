@@ -27,6 +27,7 @@ public final class ReplayChunkManager: @unchecked Sendable {
     private var activeSessionId: String? = nil
     private var currentChunkSessionId: String? = nil
     private var currentChunkUserId: String? = nil
+    private var lastKnownFrame: ScreenFramePayload? = nil
 
     private let uptimeProvider: @Sendable () -> TimeInterval
     private let dateProvider: @Sendable () -> Date
@@ -88,6 +89,7 @@ public final class ReplayChunkManager: @unchecked Sendable {
         let userChanged = (currentChunkUserId != currentUser && (!screenFrameBuffer.isEmpty || !screenTouchBuffer.isEmpty))
         if sessionChanged || userChanged {
             triggerFlushLocked(overrideEndUptime: lastEventUptime)
+            lastKnownFrame = nil
         }
         if activeSessionId != currentSession {
             let isInitialBinding = (activeSessionId == nil && lastEventUptime == nil)
@@ -98,6 +100,7 @@ public final class ReplayChunkManager: @unchecked Sendable {
                 sessionStartTime = dateProvider()
             }
             lastEventUptime = nil
+            lastKnownFrame = nil
         }
         if currentChunkSessionId == nil {
             currentChunkSessionId = currentSession
@@ -121,6 +124,7 @@ public final class ReplayChunkManager: @unchecked Sendable {
             }
 
             screenFrameBuffer.append(frame)
+            lastKnownFrame = frame
             currentBufferBytes += frameBytes
 
             if screenFrameBuffer.count >= 20 || currentBufferBytes >= Self.maxChunkBytes {
@@ -230,11 +234,42 @@ public final class ReplayChunkManager: @unchecked Sendable {
         let chunkHasErr = hasError
         let chunkHasRage = hasRageClick
 
-        let framesToUpload = screenFrameBuffer
+        var framesToUpload = screenFrameBuffer
         let touchesToUpload = screenTouchBuffer
         screenFrameBuffer.removeAll(keepingCapacity: true)
         screenTouchBuffer.removeAll(keepingCapacity: true)
         currentBufferBytes = 0
+
+        // Prevent blackscreen on touch-only chunks: fallback to lastKnownFrame
+        if framesToUpload.isEmpty, !touchesToUpload.isEmpty, let last = lastKnownFrame {
+            let alignedTs = touchesToUpload.first?.ts ?? Int64(dateProvider().timeIntervalSince1970 * 1000)
+            let fallbackFrame = ScreenFramePayload(
+                ts: alignedTs,
+                screen: last.screen,
+                w: last.w,
+                h: last.h,
+                vw: last.vw,
+                vh: last.vh,
+                mime: last.mime,
+                data: last.data,
+                masked: last.masked
+            )
+            framesToUpload = [fallbackFrame]
+        } else if let firstFrame = framesToUpload.first, let firstTouch = touchesToUpload.first, firstFrame.ts > firstTouch.ts {
+            // Align opening frame ts if touch arrived slightly before render completion
+            let adjustedFirst = ScreenFramePayload(
+                ts: firstTouch.ts,
+                screen: firstFrame.screen,
+                w: firstFrame.w,
+                h: firstFrame.h,
+                vw: firstFrame.vw,
+                vh: firstFrame.vh,
+                mime: firstFrame.mime,
+                data: firstFrame.data,
+                masked: firstFrame.masked
+            )
+            framesToUpload[0] = adjustedFirst
+        }
 
         hasError = false
         hasRageClick = false
@@ -369,6 +404,7 @@ public final class ReplayChunkManager: @unchecked Sendable {
                             self.screenFrameBuffer.removeAll(keepingCapacity: false)
                             self.screenTouchBuffer.removeAll(keepingCapacity: false)
                             self.currentBufferBytes = 0
+                            self.lastKnownFrame = nil
                         }
                         self.pauseFlushTimer()
                         self.diskQueue.clearScreenshotChunks()
