@@ -243,8 +243,9 @@ public final class ScreenCapturer {
 
         let startTime = CFAbsoluteTimeGetCurrent()
 
-        let windows = windowProvider?() ?? getVisibleWindows()
-        guard let primaryWindow = windows.first(where: { $0.isKeyWindow }) ?? windows.first else {
+        let allWindows = windowProvider?() ?? getVisibleWindows()
+        let windows = allWindows.filter { !WindowFilter.isSystemOverlayWindow($0) }
+        guard let primaryWindow = WindowFilter.primaryAppWindow(in: windows) ?? windows.first else {
             return
         }
 
@@ -294,17 +295,6 @@ public final class ScreenCapturer {
                     if !intersection.isNull && !intersection.isEmpty {
                         hasMaskedContent = true
                         drawMaskBlock(in: intersection, context: ctx.cgContext)
-                    }
-                }
-                for window in windows {
-                    let clsName = String(describing: type(of: window))
-                    if clsName.contains("KeyboardWindow") || clsName.contains("TextEffectsWindow") {
-                        let winRect = primaryWindow.convert(window.bounds, from: window)
-                        let intersection = winRect.intersection(canvasBounds)
-                        if !intersection.isNull && !intersection.isEmpty {
-                            hasMaskedContent = true
-                            drawMaskBlock(in: intersection, context: ctx.cgContext)
-                        }
                     }
                 }
             }
@@ -394,7 +384,7 @@ public final class ScreenCapturer {
         let allWindows = sceneWindows.isEmpty ? UIApplication.shared.windows : sceneWindows
 
         return allWindows
-            .filter { !$0.isHidden && $0.alpha > 0.01 && $0.bounds.width > 0 && $0.bounds.height > 0 }
+            .filter { !WindowFilter.isSystemOverlayWindow($0) && !$0.isHidden && $0.alpha > 0.01 && $0.bounds.width > 0 && $0.bounds.height > 0 }
             .sorted { $0.windowLevel < $1.windowLevel }
     }
 

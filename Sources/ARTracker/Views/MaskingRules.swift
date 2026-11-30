@@ -99,20 +99,21 @@ public struct MaskingRules: Sendable {
     public static func isSensitiveFirstResponderActive(in window: UIWindow, maskAllText: Bool) -> Bool {
         var sensitive = false
 
-        func checkFirstResponder(_ view: UIView) {
+        func checkFirstResponder(_ view: UIView, ancestorMasked: Bool) {
+            let isCurrentMasked = ancestorMasked || shouldMask(view: view, maskAllText: maskAllText)
             if view.isFirstResponder {
-                if shouldMask(view: view, maskAllText: maskAllText) {
+                if isCurrentMasked {
                     sensitive = true
                     return
                 }
             }
             for subview in view.subviews {
-                checkFirstResponder(subview)
+                checkFirstResponder(subview, ancestorMasked: isCurrentMasked)
                 if sensitive { return }
             }
         }
 
-        checkFirstResponder(window)
+        checkFirstResponder(window, ancestorMasked: false)
         return sensitive
     }
     #endif

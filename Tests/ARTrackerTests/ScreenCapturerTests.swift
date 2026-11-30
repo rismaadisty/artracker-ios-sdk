@@ -273,5 +273,51 @@ final class ScreenCapturerTests: XCTestCase {
         XCTAssertEqual(capturer.effectiveFps, 0.5)
         XCTAssertEqual(capturer.targetFps, 2.0)
     }
+
+    @MainActor
+    func testSystemOverlayWindowsAreIgnoredAndDoNotCoverAppWindow() throws {
+        final class _UITrackingElementWindowControllerStub: UIViewController {}
+        final class UITextEffectsWindowStub: UIWindow {}
+
+        let appWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        appWindow.backgroundColor = .white
+        let label = UILabel(frame: CGRect(x: 10, y: 10, width: 100, height: 30))
+        label.text = "Hello App"
+        appWindow.addSubview(label)
+        appWindow.isHidden = false
+
+        let trackingWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        trackingWindow.rootViewController = _UITrackingElementWindowControllerStub()
+        trackingWindow.windowLevel = .statusBar + 10
+        trackingWindow.isHidden = false
+
+        let textEffectsWindow = UITextEffectsWindowStub(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        textEffectsWindow.windowLevel = .statusBar + 20
+        textEffectsWindow.isHidden = false
+
+        let capturer = ScreenCapturer(quality: .standard, fps: 2.0)
+        capturer.isAppActive = { true }
+        capturer.windowProvider = { [appWindow, trackingWindow, textEffectsWindow] }
+
+        var capturedFrames: [ScreenFramePayload] = []
+        capturer.onFrameCaptured = { frame in
+            capturedFrames.append(frame)
+        }
+
+        capturer.start()
+        capturer.setPeriodicFps(nil)
+        capturer.captureImmediate(force: true)
+        capturer.flushEncodeQueueForTesting()
+        capturer.stop()
+
+        XCTAssertEqual(capturedFrames.count, 1)
+        let frame = try XCTUnwrap(capturedFrames.first)
+        XCTAssertEqual(frame.vw, 320)
+        XCTAssertEqual(frame.vh, 480)
+        let jpegData = try XCTUnwrap(Data(base64Encoded: frame.data))
+        let image = try XCTUnwrap(UIImage(data: jpegData))
+        XCTAssertGreaterThan(image.size.width, 0)
+        XCTAssertGreaterThan(image.size.height, 0)
+    }
 }
 #endif

@@ -111,7 +111,7 @@ public final class TouchTracker: @unchecked Sendable {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        let targetWindow = window.windowScene?.windows.first(where: { $0.isKeyWindow }) ?? window
+        let targetWindow = WindowFilter.primaryAppWindow(in: window.windowScene?.windows ?? [window]) ?? window
 
         for touch in touches {
             let pointInTarget = window.convert(touch.location(in: window), to: targetWindow)
@@ -237,7 +237,7 @@ public final class TouchTracker: @unchecked Sendable {
             return
         }
 
-        let targetWindow = window.windowScene?.windows.first(where: { $0.isKeyWindow }) ?? window
+        let targetWindow = WindowFilter.primaryAppWindow(in: window.windowScene?.windows ?? [window]) ?? window
         let pointInTarget = window.convert(point, to: targetWindow)
 
         processSingleTouch(

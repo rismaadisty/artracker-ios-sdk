@@ -348,7 +348,10 @@ public final class ReplayEngine: @unchecked Sendable {
             forName: UIWindow.didBecomeKeyNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            if let win = note.object as? UIWindow, WindowFilter.isSystemOverlayWindow(win) {
+                return
+            }
             Task { @MainActor in
                 self?.trigger(.window)
             }
@@ -357,7 +360,10 @@ public final class ReplayEngine: @unchecked Sendable {
             forName: UIWindow.didBecomeVisibleNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            if let win = note.object as? UIWindow, WindowFilter.isSystemOverlayWindow(win) {
+                return
+            }
             Task { @MainActor in
                 self?.trigger(.window)
             }

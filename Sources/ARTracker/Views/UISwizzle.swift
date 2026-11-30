@@ -50,7 +50,19 @@ extension UIViewController {
         guard !className.hasPrefix("_"),
               !className.hasPrefix("UIInput"),
               !className.hasPrefix("UICompatibility"),
-              !className.contains("HostingController") else {
+              !className.contains("HostingController"),
+              !className.contains("TrackingElement"),
+              !className.contains("KeyboardDock") else {
+            return
+        }
+
+        // Exclude system framework view controllers (UIKit, TextInputUI, etc.)
+        if let bundleId = Bundle(for: type(of: self)).bundleIdentifier, bundleId.hasPrefix("com.apple.") {
+            return
+        }
+
+        // Exclude view controllers hosted in system overlay windows
+        if let win = self.viewIfLoaded?.window, WindowFilter.isSystemOverlayWindow(win) {
             return
         }
 

@@ -130,10 +130,10 @@ public final class AppStartObserver {
         if let w = window {
             targetWindow = w
         } else {
-            targetWindow = UIApplication.shared.connectedScenes
+            let windows = UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }
                 .flatMap { $0.windows }
-                .first { $0.isKeyWindow }
+            targetWindow = WindowFilter.primaryAppWindow(in: windows)
         }
 
         guard let root = targetWindow?.rootViewController else { return nil }

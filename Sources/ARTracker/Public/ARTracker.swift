@@ -428,10 +428,10 @@ public final class ARTracker: @unchecked Sendable {
         #if canImport(UIKit)
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                if let window = UIApplication.shared.connectedScenes
+                let windows = UIApplication.shared.connectedScenes
                     .compactMap({ $0 as? UIWindowScene })
                     .flatMap({ $0.windows })
-                    .first(where: { $0.isKeyWindow }) {
+                if let window = WindowFilter.primaryAppWindow(in: windows) {
                     shared.recordScreenView(name: name, view: window.rootViewController?.view)
                     return
                 }
