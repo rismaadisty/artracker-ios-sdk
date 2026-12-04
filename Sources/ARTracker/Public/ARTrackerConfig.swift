@@ -114,6 +114,12 @@ public struct ARTrackerConfig: Sendable {
     /// Share of remaining sessions (0.0...1.0) recorded in BUFFER mode (kept on device, uploaded only around errors/crashes). Default: 1.0.
     public var replayOnErrorSampleRate: Double
 
+    /// Share of sessions (0.0...1.0) profiled in full (FULL mode) and uploaded continuously. Default: 0.0.
+    public var performanceSampleRate: Double
+
+    /// Share of remaining sessions (0.0...1.0) profiled in BUFFER mode (kept on device, uploaded only around errors/crashes). Default: 1.0.
+    public var performanceOnErrorSampleRate: Double
+
     internal static func normalizedSessionTimeout(_ value: TimeInterval) -> TimeInterval {
         guard value.isFinite else {
             Log.warn("sessionTimeout must be a finite number; using default 1800")
@@ -147,7 +153,9 @@ public struct ARTrackerConfig: Sendable {
         enableStartupProfiling: Bool = false,
         startupProfileSampleRate: Double = 0.1,
         replaySampleRate: Double = 0.0,
-        replayOnErrorSampleRate: Double = 1.0
+        replayOnErrorSampleRate: Double = 1.0,
+        performanceSampleRate: Double = 0.0,
+        performanceOnErrorSampleRate: Double = 1.0
     ) {
         self.environment = String(environment.prefix(64))
         self.appVersion = appVersion.map { String($0.prefix(64)) }
@@ -174,6 +182,8 @@ public struct ARTrackerConfig: Sendable {
         self.startupProfileSampleRate = max(0.0, min(startupProfileSampleRate, 1.0))
         self.replaySampleRate = replaySampleRate.isFinite ? max(0.0, min(replaySampleRate, 1.0)) : 0.0
         self.replayOnErrorSampleRate = replayOnErrorSampleRate.isFinite ? max(0.0, min(replayOnErrorSampleRate, 1.0)) : 1.0
+        self.performanceSampleRate = performanceSampleRate.isFinite ? max(0.0, min(performanceSampleRate, 1.0)) : 0.0
+        self.performanceOnErrorSampleRate = performanceOnErrorSampleRate.isFinite ? max(0.0, min(performanceOnErrorSampleRate, 1.0)) : 1.0
     }
 }
 

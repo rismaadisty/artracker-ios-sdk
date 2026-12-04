@@ -143,6 +143,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 | `debugLogging` | `Bool` | `false` | Menampilkan log internal SDK via OSLog di console debugger. |
 | `enablePerformanceMonitoring` | `Bool` | `false` | Mengaktifkan sampling performa foreground (CPU, RAM, FPS, jank, threads, thermal). |
 | `performanceSampleInterval` | `TimeInterval` | `1.0` | Interval sampling performa dalam detik (di-clamp `0.5...10.0`). |
+| `performanceSampleRate` | `Double` | `0.0` | Rasio sesi normal yang direkam performa penuh (`FULL`, 0%..100%). Default `0.0` (co-sampled dengan Session Replay). |
+| `performanceOnErrorSampleRate` | `Double` | `1.0` | Rasio sesi buffer performa yang dipromosikan & diunggah saat mengalami error/crash (default 100%). |
 | `replaySampleRate` | `Double` | `0.0` | Rasio sesi normal yang direkam dalam mode `FULL` (0%..100%). Default `0.0` (hemat data kuota penuh). |
 | `replayOnErrorSampleRate` | `Double` | `1.0` | Rasio sesi buffer yang dipromosikan & diunggah saat mengalami error/crash (default 100%). |
 | `enableAppStartTracking` | `Bool` | `true` | Melacak durasi dan rincian fase start aplikasi (`cold`, `warm`, `hot`). |
@@ -280,6 +282,11 @@ let config = ARTrackerConfig(
 Metadata `device` pada item `perf.samples` (bukan `session.start`) juga menyertakan `os_version` (format `major.minor` atau `major.minor.patch`), `ram_mb`, `storage_mb`, `cores`, dan `refresh_hz`. Field yang gagal terbaca atau tidak tersedia akan di-omit dari payload.
 
 > **Catatan Baterai & ProMotion (120 Hz):** `DisplayLinkFrameSource` mengonfigurasi `preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: Float(maxFPS), preferred: 0)` agar iOS tetap dapat menurunkan refresh rate di layar statis saat profiling aktif.
+
+#### Error-Triggered Performance Monitoring (Buffer Mode)
+Secara default saat `enablePerformanceMonitoring: true`, pemantauan performa beroperasi dalam **Buffer Mode** (`performanceSampleRate: 0.0`, `performanceOnErrorSampleRate: 1.0`, co-sampled dengan Session Replay):
+* **Sesi Sehat (Tanpa Error):** Sampel performa disimpan ke rolling buffer lokal berdurasi 60 detik (maks 20 batch) di SQLite (`held = 1`) dan **mengunggah 0 bytes** ke server. Buffer dihapus otomatis saat rotasi sesi atau clean relaunch.
+* **Sesi dengan Error / Crash:** Saat terjadi error (`ARTracker.capture(error:)`, log `.error`/`.fatal`, atau crash/OOM exit sebelumnya), SDK mempromosikan buffer 60 detik pra-error menjadi siap kirim dan membuka follow-up window 30 detik pasca-error (maks 3 pemicu per sesi dengan jeda minimal 60 detik).
 
 ### 6. Debugger & Crash Handling Safety
 
