@@ -108,5 +108,19 @@ final class ConfigTests: XCTestCase {
         let tooHigh = ARTrackerConfig(startupProfileSampleRate: 2.5)
         XCTAssertEqual(tooHigh.startupProfileSampleRate, 1.0)
     }
+
+    func testPerformanceSampleRateDefaultsToBufferModeAndClamps() {
+        let config = ARTrackerConfig()
+        XCTAssertEqual(config.performanceSampleRate, 0.0)
+        XCTAssertEqual(config.performanceOnErrorSampleRate, 1.0)
+
+        let clamped = ARTrackerConfig(performanceSampleRate: -0.2, performanceOnErrorSampleRate: 1.5)
+        XCTAssertEqual(clamped.performanceSampleRate, 0.0)
+        XCTAssertEqual(clamped.performanceOnErrorSampleRate, 1.0)
+
+        let nonFinite = ARTrackerConfig(performanceSampleRate: .nan, performanceOnErrorSampleRate: .infinity)
+        XCTAssertEqual(nonFinite.performanceSampleRate, 0.0)
+        XCTAssertEqual(nonFinite.performanceOnErrorSampleRate, 1.0)
+    }
 }
 
