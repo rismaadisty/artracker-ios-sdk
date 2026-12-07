@@ -35,23 +35,37 @@ struct PerfDevice: Sendable, Equatable {
 final class PerfMonitor: @unchecked Sendable {
     static let flushEvery = 10
     static let maxSamples = 60
+    static let followUpSeconds: TimeInterval = 30.0
+    static let maxBufferRamAgeSeconds: TimeInterval = 10.0
 
     private let sampler: PerfSampler
     private let intervalMs: Int
     private let device: @Sendable () -> PerfDevice
     private let sessionId: @Sendable () -> String?
     private let userId: @Sendable () -> String?
-    private let enqueue: @Sendable (Item) -> Void
+    private let modeSelector: (@Sendable (String) -> ReplayRecordingMode?)?
+    private let uptimeProvider: @Sendable () -> TimeInterval
+    private let enqueueWithHold: @Sendable (Item, Bool) -> Void
+    private let onPromoteSession: (@Sendable (String) -> Void)?
+    private let onDropSession: (@Sendable (String) -> Void)?
+    private let onRequestUploadFlush: (@Sendable () -> Void)?
     private let queue: DispatchQueue
     private let queueKey = DispatchSpecificKey<UInt8>()
     private let timerLock = UnfairLock()
+    private let errorPolicy = ErrorTriggerPolicy()
 
     private var timer: DispatchSourceTimer?
+    private var isModeEnabled: Bool
+    private var recordingMode: ReplayRecordingMode?
+    private var activeSessionId: String?
     private var samples: [PerfSample] = []
     private var bufferedSessionId: String?
+    private var firstBufferedSampleUptime: TimeInterval?
+    private var followUpUntilUptime: TimeInterval?
+    private var followUpEndTimer: DispatchSourceTimer?
     private var lastThermal: String?
 
-    init(
+    convenience init(
         sampler: PerfSampler,
         intervalMs: Int,
         device: @escaping @Sendable () -> PerfDevice,
@@ -60,12 +74,51 @@ final class PerfMonitor: @unchecked Sendable {
         enqueue: @escaping @Sendable (Item) -> Void,
         queue: DispatchQueue = DispatchQueue(label: "id.art.tracker.perf", qos: .utility)
     ) {
+        self.init(
+            sampler: sampler,
+            intervalMs: intervalMs,
+            device: device,
+            sessionId: sessionId,
+            userId: userId,
+            recordingMode: .full,
+            modeSelector: nil,
+            uptimeProvider: { ProcessInfo.processInfo.systemUptime },
+            enqueueWithHold: { item, _ in enqueue(item) },
+            onPromoteSession: nil,
+            onDropSession: nil,
+            onRequestUploadFlush: nil,
+            queue: queue
+        )
+    }
+
+    init(
+        sampler: PerfSampler,
+        intervalMs: Int,
+        device: @escaping @Sendable () -> PerfDevice,
+        sessionId: @escaping @Sendable () -> String?,
+        userId: @escaping @Sendable () -> String? = { SessionManager.shared.userId },
+        recordingMode: ReplayRecordingMode? = .full,
+        modeSelector: (@Sendable (String) -> ReplayRecordingMode?)? = nil,
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        enqueueWithHold: @escaping @Sendable (Item, Bool) -> Void,
+        onPromoteSession: (@Sendable (String) -> Void)? = nil,
+        onDropSession: (@Sendable (String) -> Void)? = nil,
+        onRequestUploadFlush: (@Sendable () -> Void)? = nil,
+        queue: DispatchQueue = DispatchQueue(label: "id.art.tracker.perf", qos: .utility)
+    ) {
         self.sampler = sampler
         self.intervalMs = intervalMs
         self.device = device
         self.sessionId = sessionId
         self.userId = userId
-        self.enqueue = enqueue
+        self.recordingMode = recordingMode
+        self.isModeEnabled = (recordingMode != nil)
+        self.modeSelector = modeSelector
+        self.uptimeProvider = uptimeProvider
+        self.enqueueWithHold = enqueueWithHold
+        self.onPromoteSession = onPromoteSession
+        self.onDropSession = onDropSession
+        self.onRequestUploadFlush = onRequestUploadFlush
         self.queue = queue
         self.queue.setSpecific(key: queueKey, value: 1)
     }
@@ -75,11 +128,13 @@ final class PerfMonitor: @unchecked Sendable {
             timer?.cancel()
             timer = nil
         }
+        followUpEndTimer?.cancel()
+        followUpEndTimer = nil
     }
 
     func start() {
         let didStart: Bool = timerLock.withLock {
-            guard timer == nil else { return false }
+            guard isModeEnabled, timer == nil else { return false }
             let t = DispatchSource.makeTimerSource(queue: queue)
             let interval = DispatchTimeInterval.milliseconds(intervalMs)
             t.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(100))
@@ -108,6 +163,46 @@ final class PerfMonitor: @unchecked Sendable {
         }
     }
 
+    func evaluateSessionMode(sessionId: String) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            evaluateSessionModeOnQueue(sessionId: sessionId)
+        } else {
+            queue.async { [weak self] in
+                self?.evaluateSessionModeOnQueue(sessionId: sessionId)
+            }
+        }
+    }
+
+    func setRecordingMode(_ mode: ReplayRecordingMode?, sessionId: String) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            applyModeTransitionOnQueue(newMode: mode, sessionId: sessionId)
+        } else {
+            queue.async { [weak self] in
+                self?.applyModeTransitionOnQueue(newMode: mode, sessionId: sessionId)
+            }
+        }
+    }
+
+    func onError() {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            onErrorOnQueue()
+        } else {
+            queue.async { [weak self] in
+                self?.onErrorOnQueue()
+            }
+        }
+    }
+
+    func recordMemoryWarning() {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            recordMemoryWarningOnQueue()
+        } else {
+            queue.sync {
+                self.recordMemoryWarningOnQueue()
+            }
+        }
+    }
+
     func tick() {
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             tickOnQueue()
@@ -128,11 +223,117 @@ final class PerfMonitor: @unchecked Sendable {
         }
     }
 
+    private func evaluateSessionModeOnQueue(sessionId: String) {
+        guard activeSessionId != sessionId else { return }
+        let selected = modeSelector?(sessionId) ?? recordingMode
+        applyModeTransitionOnQueue(newMode: selected, sessionId: sessionId)
+    }
+
+    private func applyModeTransitionOnQueue(newMode: ReplayRecordingMode?, sessionId: String) {
+        if let oldSession = activeSessionId, oldSession != sessionId {
+            let inFollowUp = isInFollowUpOnQueue(nowUptime: uptimeProvider())
+            if recordingMode == .full || inFollowUp {
+                flushOnQueue(overrideHeld: inFollowUp ? false : nil)
+            } else if recordingMode == .buffer {
+                samples.removeAll(keepingCapacity: true)
+                bufferedSessionId = nil
+                firstBufferedSampleUptime = nil
+                onDropSession?(oldSession)
+            }
+            followUpEndTimer?.cancel()
+            followUpEndTimer = nil
+            followUpUntilUptime = nil
+        } else if let buffered = bufferedSessionId, buffered != sessionId {
+            // Fallback for callers that rotated sessionId before activeSessionId was bound.
+            if recordingMode == .full {
+                flushOnQueue()
+            } else if recordingMode == .buffer {
+                samples.removeAll(keepingCapacity: true)
+                bufferedSessionId = nil
+                firstBufferedSampleUptime = nil
+                onDropSession?(buffered)
+            }
+        }
+
+        recordingMode = newMode
+        activeSessionId = sessionId
+        timerLock.withLock {
+            isModeEnabled = (newMode != nil)
+        }
+
+        if newMode == nil {
+            samples.removeAll(keepingCapacity: true)
+            bufferedSessionId = nil
+            firstBufferedSampleUptime = nil
+            stop()
+        }
+    }
+
+    private func isInFollowUpOnQueue(nowUptime: TimeInterval) -> Bool {
+        if let until = followUpUntilUptime {
+            return nowUptime < until
+        }
+        return false
+    }
+
+    private func isCurrentHeldOnQueue(nowUptime: TimeInterval) -> Bool {
+        guard recordingMode == .buffer else { return false }
+        return !isInFollowUpOnQueue(nowUptime: nowUptime)
+    }
+
+    private func onErrorOnQueue() {
+        guard recordingMode == .buffer else { return }
+        guard let currentSession = bufferedSessionId ?? activeSessionId ?? sessionId() else { return }
+        let nowUptime = uptimeProvider()
+        let nowMs = Int64(nowUptime * 1000.0)
+        guard errorPolicy.admit(sessionId: currentSession, nowMs: nowMs) else { return }
+
+        flushOnQueue(overrideHeld: true)
+        onPromoteSession?(currentSession)
+
+        followUpUntilUptime = nowUptime + Self.followUpSeconds
+        followUpEndTimer?.cancel()
+        let endTimer = DispatchSource.makeTimerSource(queue: queue)
+        endTimer.schedule(deadline: .now() + Self.followUpSeconds)
+        endTimer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.flushOnQueue(overrideHeld: false)
+            self.followUpUntilUptime = nil
+            self.followUpEndTimer = nil
+            self.onRequestUploadFlush?()
+        }
+        endTimer.resume()
+        followUpEndTimer = endTimer
+    }
+
+    private func recordMemoryWarningOnQueue() {
+        guard let mode = recordingMode else { return }
+        guard let sid = activeSessionId ?? sessionId() else { return }
+        let held = (mode == .buffer) && isCurrentHeldOnQueue(nowUptime: uptimeProvider())
+        let item = Item(
+            type: .event,
+            name: "perf.memory_warning",
+            sessionId: sid,
+            userId: userId(),
+            attributes: [:]
+        )
+        enqueueWithHold(item, held)
+    }
+
     private func tickOnQueue() {
         guard let currentSessionId = sessionId() else { return }
 
-        if let buffered = bufferedSessionId, buffered != currentSessionId {
-            flushOnQueue()
+        if activeSessionId != currentSessionId {
+            evaluateSessionModeOnQueue(sessionId: currentSessionId)
+        }
+        guard let mode = recordingMode else { return }
+
+        let nowUptime = uptimeProvider()
+        if let until = followUpUntilUptime, nowUptime >= until {
+            flushOnQueue(overrideHeld: false)
+            followUpUntilUptime = nil
+            followUpEndTimer?.cancel()
+            followUpEndTimer = nil
         }
 
         let sample = sampler.sample()
@@ -151,27 +352,33 @@ final class PerfMonitor: @unchecked Sendable {
                             "to": .string(currentThermal)
                         ]
                     )
-                    enqueue(thermalItem)
+                    let held = (mode == .buffer) && isCurrentHeldOnQueue(nowUptime: nowUptime)
+                    enqueueWithHold(thermalItem, held)
                 }
             } else {
                 lastThermal = currentThermal
             }
         }
 
+        if samples.isEmpty {
+            firstBufferedSampleUptime = nowUptime
+        }
         bufferedSessionId = currentSessionId
         samples.append(sample)
 
-        if samples.count >= Self.flushEvery {
+        let ramAge = nowUptime - (firstBufferedSampleUptime ?? nowUptime)
+        if samples.count >= Self.flushEvery || (mode == .buffer && ramAge >= Self.maxBufferRamAgeSeconds) {
             flushOnQueue()
         }
     }
 
-    private func flushOnQueue() {
+    private func flushOnQueue(overrideHeld: Bool? = nil) {
         guard !samples.isEmpty else { return }
 
         let targetSessionId = bufferedSessionId
         let targetUserId = userId()
         let dev = device()
+        let held = overrideHeld ?? isCurrentHeldOnQueue(nowUptime: uptimeProvider())
 
         var deviceObject: [String: JSONValue] = [
             "ram_mb": .number(Double(dev.ramMb)),
@@ -209,11 +416,12 @@ final class PerfMonitor: @unchecked Sendable {
                     "samples": .array(chunk.map { $0.toJSON() })
                 ]
             )
-            enqueue(item)
+            enqueueWithHold(item, held)
         }
 
         samples.removeAll(keepingCapacity: true)
         bufferedSessionId = nil
+        firstBufferedSampleUptime = nil
     }
 }
 
