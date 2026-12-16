@@ -10,7 +10,7 @@ public enum WindowFilter {
     /// Returns `true` if the given window is an internal system/overlay window
     /// that should be excluded from capture and primary window selection.
     public static func isSystemOverlayWindow(_ window: UIWindow) -> Bool {
-        let clsName = String(describing: type(of: window))
+        let clsName = NSStringFromClass(type(of: window))
 
         // Check common internal UIKit system window class names
         if clsName.hasPrefix("_") ||
@@ -24,7 +24,7 @@ public enum WindowFilter {
 
         // Check if rootViewController is a system tracking or keyboard controller
         if let root = window.rootViewController {
-            let rootCls = String(describing: type(of: root))
+            let rootCls = NSStringFromClass(type(of: root))
             if rootCls.contains("TrackingElement") ||
                 rootCls.contains("InputWindowController") ||
                 rootCls.contains("KeyboardDockController") ||

@@ -20,11 +20,34 @@ public final class ScreenCapturer {
     private var slowCaptureCount: Int = 0
     private var lastSlowCaptureUptime: TimeInterval = 0
 
-    // Duplicate suppression & Periodic Keyframe Heartbeat
-    private var lastFrameHash: UInt32?
+    // Duplicate suppression, Keyframe Heartbeat & backpressure state (owned by encodeQueue)
+    private final class EncodeState: @unchecked Sendable {
+        let lock = UnfairLock()
+        var inFlightCount: Int = 0
+        var lastFrameHash: UInt32?
+        var lastCapturedUptime: TimeInterval = 0
+        var lastAppliedResetGeneration: UInt64 = 0
+    }
+    private let encodeState = EncodeState()
     public var keyframeInterval: TimeInterval = 30.0
-    private var lastCapturedUptime: TimeInterval = 0
+    private var hashResetGeneration: UInt64 = 0
     internal var uptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    // Scroll-aware throttling (Opsi 2) & encode backpressure
+    public var trackingThrottleInterval: TimeInterval = 1.5
+    private var trackingWindowStartUptime: TimeInterval?
+    private var pendingPostScrollCapture: Bool = false
+    private var isTouchDragging: Bool = false
+    internal var isScrolling: (() -> Bool)? = nil
+    internal var scheduleOnDefaultRunLoopMode: (@escaping @MainActor () -> Void) -> Void = { block in
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated {
+                block()
+            }
+        }
+    }
+
+    private let maxInFlightEncodes: Int = 1
 
     // Keyboard tracking
     private var keyboardFrame: CGRect?
@@ -79,9 +102,17 @@ public final class ScreenCapturer {
     }
 
     public func setPeriodicFps(_ fps: Double?) {
+        guard self.periodicFps != fps else { return }
         self.periodicFps = fps
         if isRunning && !isPaused {
             restartTimer()
+        }
+    }
+
+    public func setTouchDragging(_ dragging: Bool) {
+        self.isTouchDragging = dragging
+        if !dragging && pendingPostScrollCapture {
+            schedulePostScrollCatchUpIfNeeded()
         }
     }
 
@@ -116,6 +147,9 @@ public final class ScreenCapturer {
     public func stop() {
         isRunning = false
         isPaused = false
+        pendingPostScrollCapture = false
+        trackingWindowStartUptime = nil
+        isTouchDragging = false
         timer?.cancel()
         timer = nil
         for token in observerTokens {
@@ -127,9 +161,9 @@ public final class ScreenCapturer {
     public func captureImmediate(triggerReason: String? = nil, force: Bool = false) {
         guard isRunning else { return }
         if force {
-            lastFrameHash = nil
+            hashResetGeneration &+= 1
         }
-        performCapture(isPeriodic: false)
+        performCapture(isPeriodic: false, force: force)
     }
 
     // MARK: - Lifecycle & Notifications
@@ -213,9 +247,9 @@ public final class ScreenCapturer {
     private func resumeTimer() {
         guard isRunning, isPaused else { return }
         isPaused = false
-        lastFrameHash = nil
+        hashResetGeneration &+= 1
         restartTimer()
-        performCapture(isPeriodic: false)
+        performCapture(isPeriodic: false, force: true)
     }
 
     private func restartTimer() {
@@ -244,10 +278,66 @@ public final class ScreenCapturer {
 
     // MARK: - Capture Core
 
-    private func performCapture(isPeriodic: Bool = false) {
+    private func isCurrentlyScrolling() -> Bool {
+        if let custom = isScrolling {
+            return custom() || isTouchDragging
+        }
+        return RunLoop.current.currentMode == .tracking || isTouchDragging
+    }
+
+    private func schedulePostScrollCatchUpIfNeeded() {
+        guard !pendingPostScrollCapture else { return }
+        pendingPostScrollCapture = true
+        scheduleOnDefaultRunLoopMode { [weak self] in
+            guard let self = self, self.isRunning, !self.isPaused else {
+                self?.pendingPostScrollCapture = false
+                return
+            }
+            if self.isCurrentlyScrolling() {
+                // Still dragging or decelerating; re-arm until scrolling fully settles
+                self.pendingPostScrollCapture = false
+                self.schedulePostScrollCatchUpIfNeeded()
+                return
+            }
+            self.pendingPostScrollCapture = false
+            self.trackingWindowStartUptime = nil
+            self.performCapture(isPeriodic: false, force: false)
+        }
+    }
+
+    private func performCapture(isPeriodic: Bool = false, force: Bool = false) {
         // Strict GPU & Background Guard: prevent 0xbaadca11 termination
         guard isAppActive() else {
             return
+        }
+
+        let currentUptime = uptimeProvider()
+
+        if !force {
+            // Opsi 2: Skip captures during short/normal scrolls, allow throttled fallback on long non-stop scrolls
+            if isCurrentlyScrolling() {
+                if let windowStart = trackingWindowStartUptime {
+                    if currentUptime - windowStart < trackingThrottleInterval {
+                        schedulePostScrollCatchUpIfNeeded()
+                        return
+                    }
+                    trackingWindowStartUptime = currentUptime
+                    schedulePostScrollCatchUpIfNeeded()
+                } else {
+                    trackingWindowStartUptime = currentUptime
+                    schedulePostScrollCatchUpIfNeeded()
+                    return
+                }
+            } else {
+                trackingWindowStartUptime = nil
+                pendingPostScrollCapture = false
+            }
+
+            // Backpressure guard for memory-constrained devices (e.g. 3GB RAM)
+            let isBusy = encodeState.lock.withLock { encodeState.inFlightCount >= maxInFlightEncodes }
+            if isBusy {
+                return
+            }
         }
 
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -277,8 +367,9 @@ public final class ScreenCapturer {
         var maskCheckFailed = false
         var hasMaskedContent = false
 
-        // Check if active first responder is sensitive
-        let isFirstResponderSensitive = windows.contains { window in
+        // D1: Only traverse for sensitive first responder when keyboard is actually visible
+        let shouldCheckKeyboardMask = self.isKeyboardVisible && self.keyboardFrame != nil
+        let isFirstResponderSensitive = shouldCheckKeyboardMask && windows.contains { window in
             self.isSensitiveFirstResponderChecker(window, self.maskAllText)
         }
 
@@ -335,19 +426,6 @@ public final class ScreenCapturer {
         let captureElapsed = CFAbsoluteTimeGetCurrent() - startTime
         handleWatchdog(captureElapsed: captureElapsed)
 
-        let currentUptime = uptimeProvider()
-        let isHeartbeatDue = isPeriodic && (currentUptime - lastCapturedUptime >= keyframeInterval)
-
-        // Duplicate suppression: 64x64 CRC
-        if let frameHash = compute64x64Hash(image: capturedImage) {
-            if frameHash == self.lastFrameHash && !isHeartbeatDue {
-                // Duplicate frame detected and heartbeat not due: skip encoding
-                return
-            }
-            self.lastFrameHash = frameHash
-        }
-        self.lastCapturedUptime = currentUptime
-
         // Package frame metadata
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
         let screen = self.currentScreenName
@@ -357,26 +435,57 @@ public final class ScreenCapturer {
         let viewportHeight = Double(canvasBounds.height)
         let jpegQuality = quality.jpegQuality
         let masked = hasMaskedContent
+        let hbInterval = self.keyframeInterval
+        let generation = self.hashResetGeneration
+        let state = self.encodeState
+        let onCaptured = self.onFrameCaptured
 
-        // Offload JPEG encoding + Base64 conversion to background queue
-        encodeQueue.async { [weak self] in
-            guard let jpegData = capturedImage.jpegData(compressionQuality: jpegQuality) else {
-                return
+        state.lock.withLock {
+            state.inFlightCount += 1
+        }
+
+        // C: Offload duplicate 64x64 hash, JPEG encoding, and Base64 conversion to background queue
+        encodeQueue.async {
+            defer {
+                state.lock.withLock {
+                    state.inFlightCount = max(0, state.inFlightCount - 1)
+                }
             }
-            let base64 = jpegData.base64EncodedString()
-            let payload = ScreenFramePayload(
-                ts: ts,
-                screen: screen,
-                w: pixelWidth,
-                h: pixelHeight,
-                vw: viewportWidth,
-                vh: viewportHeight,
-                mime: "image/jpeg",
-                data: base64,
-                masked: masked
-            )
 
-            self?.onFrameCaptured?(payload)
+            autoreleasepool {
+                if force || generation != state.lastAppliedResetGeneration {
+                    state.lastFrameHash = nil
+                    state.lastAppliedResetGeneration = generation
+                }
+
+                let isHeartbeatDue = isPeriodic && (currentUptime - state.lastCapturedUptime >= hbInterval)
+
+                if let frameHash = Self.compute64x64Hash(image: capturedImage) {
+                    if !force && frameHash == state.lastFrameHash && !isHeartbeatDue {
+                        return
+                    }
+                    state.lastFrameHash = frameHash
+                }
+                state.lastCapturedUptime = currentUptime
+
+                guard let jpegData = capturedImage.jpegData(compressionQuality: jpegQuality) else {
+                    return
+                }
+                let base64 = jpegData.base64EncodedString()
+                let payload = ScreenFramePayload(
+                    ts: ts,
+                    screen: screen,
+                    w: pixelWidth,
+                    h: pixelHeight,
+                    vw: viewportWidth,
+                    vh: viewportHeight,
+                    mime: "image/jpeg",
+                    data: base64,
+                    masked: masked
+                )
+
+                onCaptured?(payload)
+            }
         }
     }
 
@@ -427,7 +536,7 @@ public final class ScreenCapturer {
 
     // MARK: - Duplicate Detection (64x64 Grayscale CRC)
 
-    private func compute64x64Hash(image: UIImage) -> UInt32? {
+    private static func compute64x64Hash(image: UIImage) -> UInt32? {
         guard let cgImage = image.cgImage else { return nil }
         let width = 64
         let height = 64

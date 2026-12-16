@@ -34,13 +34,6 @@ public struct MaskingRules: Sendable {
             return true
         }
 
-        let clsName = String(describing: type(of: view))
-
-        // When maskAllText is on, mask every SwiftUI hosting area entirely
-        if maskAllText && (clsName.contains("HostingView") || clsName.contains("_UIHostingView")) {
-            return true
-        }
-
         if let tf = view as? UITextField {
             if tf.isSecureTextEntry { return true }
             if let ct = tf.textContentType {
@@ -59,6 +52,13 @@ public struct MaskingRules: Sendable {
         }
 
         if let id = view.accessibilityIdentifier, id.hasPrefix("mask:") {
+            return true
+        }
+
+        let clsName = NSStringFromClass(type(of: view))
+
+        // When maskAllText is on, mask every SwiftUI hosting area entirely
+        if maskAllText && (clsName.contains("HostingView") || clsName.contains("_UIHostingView")) {
             return true
         }
 

@@ -485,11 +485,34 @@ public final class ReplayEngine: @unchecked Sendable {
             if kind == "down" {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
+                        self.screenCapturer?.setTouchDragging(false)
                         self.handleUserTouchDown(nowMs: nowMs)
                     }
                 } else {
                     Task { @MainActor [weak self] in
+                        self?.screenCapturer?.setTouchDragging(false)
                         self?.handleUserTouchDown(nowMs: nowMs)
+                    }
+                }
+            } else if kind == "move" {
+                self.cancelDebouncedScreenshot()
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self.screenCapturer?.setTouchDragging(true)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.screenCapturer?.setTouchDragging(true)
+                    }
+                }
+            } else if kind == "up" {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self.screenCapturer?.setTouchDragging(false)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.screenCapturer?.setTouchDragging(false)
                     }
                 }
             }
@@ -508,6 +531,13 @@ public final class ReplayEngine: @unchecked Sendable {
             if kind == "down" || kind == "up" {
                 self.scheduleDebouncedScreenshot()
             }
+        }
+    }
+
+    public func cancelDebouncedScreenshot() {
+        lock.withLock {
+            pendingDebounceWorkItem?.cancel()
+            pendingDebounceWorkItem = nil
         }
     }
 

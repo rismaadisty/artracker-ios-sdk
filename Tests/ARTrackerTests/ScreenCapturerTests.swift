@@ -363,5 +363,118 @@ final class ScreenCapturerTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(capturedFrames.count, 2, "Heartbeat keyframe must be emitted after 30s static idle")
     }
+
+    @MainActor
+    func testScrollingShortBurstSkipsDuringTrackingAndCapturesCatchUpOnDefaultMode() {
+        var simulatedUptime: TimeInterval = 200.0
+        var scrolling = true
+        var scheduledCatchUp: (@MainActor () -> Void)?
+
+        let capturer = ScreenCapturer(quality: .standard, fps: 2.0)
+        let window = createTestWindow()
+        capturer.isAppActive = { true }
+        capturer.windowProvider = { [window] }
+        capturer.uptimeProvider = { simulatedUptime }
+        capturer.trackingThrottleInterval = 1.5
+        capturer.isScrolling = { scrolling }
+        capturer.scheduleOnDefaultRunLoopMode = { block in
+            scheduledCatchUp = block
+        }
+
+        var capturedFrames: [ScreenFramePayload] = []
+        capturer.onFrameCaptured = { frame in
+            capturedFrames.append(frame)
+        }
+
+        capturer.start()
+        capturer.setPeriodicFps(nil)
+
+        // First capture while scrolling at t = 200.0 -> skipped, sets tracking window start
+        capturer.captureImmediate(triggerReason: "periodic", force: false)
+        capturer.flushEncodeQueueForTesting()
+        XCTAssertEqual(capturedFrames.count, 0)
+        XCTAssertNotNil(scheduledCatchUp)
+
+        // Second capture at t = 200.5 (< 1.5s) -> still skipped
+        simulatedUptime = 200.5
+        capturer.captureImmediate(triggerReason: "touch.debounce", force: false)
+        capturer.flushEncodeQueueForTesting()
+        XCTAssertEqual(capturedFrames.count, 0)
+
+        // Scroll ends: RunLoop returns to .default mode and catch-up fires
+        scrolling = false
+        scheduledCatchUp?()
+        capturer.flushEncodeQueueForTesting()
+        capturer.stop()
+
+        XCTAssertEqual(capturedFrames.count, 1, "Catch-up frame must be captured when scrolling stops")
+    }
+
+    @MainActor
+    func testScrollingLongBurstAllowsThrottledCaptureAfterInterval() {
+        var simulatedUptime: TimeInterval = 300.0
+        let capturer = ScreenCapturer(quality: .standard, fps: 2.0)
+        let window = createTestWindow()
+        capturer.isAppActive = { true }
+        capturer.windowProvider = { [window] }
+        capturer.uptimeProvider = { simulatedUptime }
+        capturer.trackingThrottleInterval = 1.5
+        capturer.isScrolling = { true }
+        capturer.scheduleOnDefaultRunLoopMode = { _ in }
+
+        var capturedFrames: [ScreenFramePayload] = []
+        capturer.onFrameCaptured = { frame in
+            capturedFrames.append(frame)
+        }
+
+        capturer.start()
+        capturer.setPeriodicFps(nil)
+
+        // Start of scroll at t = 300.0 -> skipped
+        capturer.captureImmediate(triggerReason: "periodic", force: false)
+        capturer.flushEncodeQueueForTesting()
+        XCTAssertEqual(capturedFrames.count, 0)
+
+        // At t = 301.0 (< 1.5s) -> skipped
+        simulatedUptime = 301.0
+        capturer.captureImmediate(triggerReason: "periodic", force: false)
+        capturer.flushEncodeQueueForTesting()
+        XCTAssertEqual(capturedFrames.count, 0)
+
+        // At t = 301.6 (>= 1.5s) -> 1 throttled capture allowed during continuous scroll
+        simulatedUptime = 301.6
+        capturer.captureImmediate(triggerReason: "periodic", force: false)
+        capturer.flushEncodeQueueForTesting()
+        capturer.stop()
+
+        XCTAssertEqual(capturedFrames.count, 1, "Throttled capture should be allowed after trackingThrottleInterval during long scroll")
+    }
+
+    @MainActor
+    func testSensitiveFirstResponderCheckerSkippedWhenKeyboardHidden() {
+        let capturer = ScreenCapturer(quality: .standard, fps: 2.0, maskAllText: false)
+        let window = createTestWindow()
+        capturer.isAppActive = { true }
+        capturer.windowProvider = { [window] }
+
+        var checkerCalls = 0
+        capturer.isSensitiveFirstResponderChecker = { _, _ in
+            checkerCalls += 1
+            return false
+        }
+
+        capturer.start()
+        capturer.setPeriodicFps(nil)
+        capturer.setKeyboardFrameForTesting(nil)
+        capturer.captureImmediate(force: true)
+        capturer.flushEncodeQueueForTesting()
+        XCTAssertEqual(checkerCalls, 0, "Should skip first-responder traversal when keyboard is not visible")
+
+        capturer.setKeyboardFrameForTesting(CGRect(x: 0, y: 260, width: 320, height: 220))
+        capturer.captureImmediate(force: true)
+        capturer.flushEncodeQueueForTesting()
+        capturer.stop()
+        XCTAssertEqual(checkerCalls, 1, "Should check first-responder when keyboard is visible")
+    }
 }
 #endif

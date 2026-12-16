@@ -42,6 +42,22 @@ public final class ReplayChunkManager: @unchecked Sendable {
     private var isScreenshotDisabled: Bool = false
     private var retryNotBeforeUptime: TimeInterval = 0
 
+    private let isoFormatter = ISO8601DateFormatter()
+
+    private struct PendingChunkSnapshot: Sendable {
+        let seq: Int
+        let chunkSession: String
+        let chunkUser: String?
+        let durationMs: Double
+        let sessionStartTime: Date
+        let hasError: Bool
+        let hasRageClick: Bool
+        let frames: [ScreenFramePayload]
+        let touches: [ScreenTouchPoint]
+        let lastKnownFrame: ScreenFramePayload?
+        let fallbackNowMs: Int64
+    }
+
     // Callbacks
     public var onScreenshotDisabled: (@Sendable () -> Void)?
     public var onBudgetGovernorAlert: (@Sendable (_ shouldHalveFps: Bool, _ shouldStepDownQuality: Bool) -> Void)?
@@ -84,11 +100,14 @@ public final class ReplayChunkManager: @unchecked Sendable {
 
     // MARK: - Screenshot Appending
 
-    private func prepareSessionLocked(_ currentSession: String, _ currentUser: String?) {
+    private func prepareSessionLocked(_ currentSession: String, _ currentUser: String?) -> [PendingChunkSnapshot] {
+        var snapshots: [PendingChunkSnapshot] = []
         let sessionChanged = (currentChunkSessionId != nil && currentChunkSessionId != currentSession)
         let userChanged = (currentChunkUserId != currentUser && (!screenFrameBuffer.isEmpty || !screenTouchBuffer.isEmpty))
         if sessionChanged || userChanged {
-            triggerFlushLocked(overrideEndUptime: lastEventUptime)
+            if let snap = takeFlushSnapshotLocked(overrideEndUptime: lastEventUptime) {
+                snapshots.append(snap)
+            }
             lastKnownFrame = nil
         }
         if activeSessionId != currentSession {
@@ -108,19 +127,22 @@ public final class ReplayChunkManager: @unchecked Sendable {
         if currentChunkUserId == nil {
             currentChunkUserId = currentUser
         }
+        return snapshots
     }
 
     public func appendScreenFrame(_ frame: ScreenFramePayload) {
-        lock.withLock {
-            guard !isScreenshotDisabled else { return }
+        let snapshots = lock.withLock { () -> [PendingChunkSnapshot] in
+            guard !isScreenshotDisabled else { return [] }
             let currentSession = sessionIdProvider()
             let currentUser = userIdProvider()
-            prepareSessionLocked(currentSession, currentUser)
+            var snaps = prepareSessionLocked(currentSession, currentUser)
             lastEventUptime = uptimeProvider()
 
             let frameBytes = frame.data.utf8.count
             if !screenFrameBuffer.isEmpty && (currentBufferBytes + frameBytes > Self.maxChunkBytes) {
-                triggerFlushLocked()
+                if let snap = takeFlushSnapshotLocked() {
+                    snaps.append(snap)
+                }
             }
 
             screenFrameBuffer.append(frame)
@@ -128,21 +150,45 @@ public final class ReplayChunkManager: @unchecked Sendable {
             currentBufferBytes += frameBytes
 
             if screenFrameBuffer.count >= 20 || currentBufferBytes >= Self.maxChunkBytes {
-                triggerFlushLocked()
+                if let snap = takeFlushSnapshotLocked() {
+                    snaps.append(snap)
+                }
+            }
+            return snaps
+        }
+
+        if !snapshots.isEmpty {
+            workerQueue.async { [weak self] in
+                guard let self = self else { return }
+                for snap in snapshots {
+                    self.persistSnapshot(snap)
+                }
             }
         }
     }
 
     public func appendScreenTouch(_ touch: ScreenTouchPoint) {
-        lock.withLock {
-            guard !isScreenshotDisabled else { return }
+        let snapshots = lock.withLock { () -> [PendingChunkSnapshot] in
+            guard !isScreenshotDisabled else { return [] }
             let currentSession = sessionIdProvider()
             let currentUser = userIdProvider()
-            prepareSessionLocked(currentSession, currentUser)
+            var snaps = prepareSessionLocked(currentSession, currentUser)
             lastEventUptime = uptimeProvider()
             screenTouchBuffer.append(touch)
             if screenFrameBuffer.count >= 20 || screenTouchBuffer.count >= 200 {
-                triggerFlushLocked()
+                if let snap = takeFlushSnapshotLocked() {
+                    snaps.append(snap)
+                }
+            }
+            return snaps
+        }
+
+        if !snapshots.isEmpty {
+            workerQueue.async { [weak self] in
+                guard let self = self else { return }
+                for snap in snapshots {
+                    self.persistSnapshot(snap)
+                }
             }
         }
     }
@@ -153,8 +199,8 @@ public final class ReplayChunkManager: @unchecked Sendable {
                 completion?()
                 return
             }
-            self.lock.withLock {
-                self.triggerFlushLocked()
+            if let snap = self.lock.withLock({ self.takeFlushSnapshotLocked() }) {
+                self.persistSnapshot(snap)
             }
             self.processPendingUploads(completion: completion)
         }
@@ -188,8 +234,8 @@ public final class ReplayChunkManager: @unchecked Sendable {
             timer.schedule(deadline: .now() + seconds)
             timer.setEventHandler { [weak self] in
                 guard let self = self else { return }
-                self.lock.withLock {
-                    self.triggerFlushLocked()
+                if let snap = self.lock.withLock({ self.takeFlushSnapshotLocked() }) {
+                    self.persistSnapshot(snap)
                 }
                 self.processPendingUploads(completion: nil)
                 self.oneShotFlushTimer = nil
@@ -203,17 +249,18 @@ public final class ReplayChunkManager: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: workerQueue)
         timer.schedule(deadline: .now() + 10.0, repeating: 10.0)
         timer.setEventHandler { [weak self] in
-            self?.lock.withLock {
-                self?.triggerFlushLocked()
+            guard let self = self else { return }
+            if let snap = self.lock.withLock({ self.takeFlushSnapshotLocked() }) {
+                self.persistSnapshot(snap)
             }
-            self?.processPendingUploads(completion: nil)
+            self.processPendingUploads(completion: nil)
         }
         timer.resume()
         self.flushTimer = timer
     }
 
-    private func triggerFlushLocked(overrideEndUptime: TimeInterval? = nil) {
-        guard !screenFrameBuffer.isEmpty || !screenTouchBuffer.isEmpty else { return }
+    private func takeFlushSnapshotLocked(overrideEndUptime: TimeInterval? = nil) -> PendingChunkSnapshot? {
+        guard !screenFrameBuffer.isEmpty || !screenTouchBuffer.isEmpty else { return nil }
 
         let chunkSession = currentChunkSessionId ?? sessionIdProvider()
         let chunkUser = currentChunkUserId ?? userIdProvider()
@@ -230,19 +277,43 @@ public final class ReplayChunkManager: @unchecked Sendable {
             effectiveEndUptime = nowUptime
         }
         let durationMs = max(100.0, (effectiveEndUptime - sessionStartUptime) * 1000.0)
-        let sTime = ISO8601DateFormatter().string(from: sessionStartTime)
         let chunkHasErr = hasError
         let chunkHasRage = hasRageClick
 
-        var framesToUpload = screenFrameBuffer
+        let framesToUpload = screenFrameBuffer
         let touchesToUpload = screenTouchBuffer
         screenFrameBuffer.removeAll(keepingCapacity: true)
         screenTouchBuffer.removeAll(keepingCapacity: true)
         currentBufferBytes = 0
 
+        hasError = false
+        hasRageClick = false
+
+        let seq = currentChunkSeq
+        currentChunkSeq += 1
+
+        return PendingChunkSnapshot(
+            seq: seq,
+            chunkSession: chunkSession,
+            chunkUser: chunkUser,
+            durationMs: durationMs,
+            sessionStartTime: sessionStartTime,
+            hasError: chunkHasErr,
+            hasRageClick: chunkHasRage,
+            frames: framesToUpload,
+            touches: touchesToUpload,
+            lastKnownFrame: lastKnownFrame,
+            fallbackNowMs: Int64(dateProvider().timeIntervalSince1970 * 1000)
+        )
+    }
+
+    private func persistSnapshot(_ snapshot: PendingChunkSnapshot) {
+        var framesToUpload = snapshot.frames
+        let touchesToUpload = snapshot.touches
+
         // Prevent blackscreen on touch-only chunks: fallback to lastKnownFrame
-        if framesToUpload.isEmpty, !touchesToUpload.isEmpty, let last = lastKnownFrame {
-            let alignedTs = touchesToUpload.first?.ts ?? Int64(dateProvider().timeIntervalSince1970 * 1000)
+        if framesToUpload.isEmpty, !touchesToUpload.isEmpty, let last = snapshot.lastKnownFrame {
+            let alignedTs = touchesToUpload.first?.ts ?? snapshot.fallbackNowMs
             let fallbackFrame = ScreenFramePayload(
                 ts: alignedTs,
                 screen: last.screen,
@@ -271,16 +342,11 @@ public final class ReplayChunkManager: @unchecked Sendable {
             framesToUpload[0] = adjustedFirst
         }
 
-        hasError = false
-        hasRageClick = false
-
-        let seq = currentChunkSeq
-        currentChunkSeq += 1
-
+        let sTime = isoFormatter.string(from: snapshot.sessionStartTime)
         let payload = ScreenChunkPayload(
             format: "artracker-screen-v1",
             platform: "ios",
-            seq: seq,
+            seq: snapshot.seq,
             frames: framesToUpload,
             touches: touchesToUpload
         )
@@ -289,16 +355,16 @@ public final class ReplayChunkManager: @unchecked Sendable {
            let gzipped = try? Gzip.compress(data: jsonData) {
             let totalEvents = framesToUpload.count + touchesToUpload.count
             let item = ReplayQueueItem(
-                seq: seq,
+                seq: snapshot.seq,
                 format: "artracker-screen-v1",
                 count: totalEvents,
-                duration: durationMs,
-                hasError: chunkHasErr,
-                hasRage: chunkHasRage,
+                duration: snapshot.durationMs,
+                hasError: snapshot.hasError,
+                hasRage: snapshot.hasRageClick,
                 startTime: sTime,
                 data: gzipped,
-                sessionId: chunkSession,
-                userId: chunkUser
+                sessionId: snapshot.chunkSession,
+                userId: snapshot.chunkUser
             )
             diskQueue.enqueue(item)
 

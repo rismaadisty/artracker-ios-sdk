@@ -111,11 +111,32 @@ public final class TouchTracker: @unchecked Sendable {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        let targetWindow = WindowFilter.primaryAppWindow(in: window.windowScene?.windows ?? [window]) ?? window
+        var cachedTargetWindow: UIWindow?
 
         for touch in touches {
-            let pointInTarget = window.convert(touch.location(in: window), to: targetWindow)
             let touchId = ObjectIdentifier(touch)
+
+            // 120Hz ProMotion fast-path: skip expensive window lookup & coordinate conversion for throttled .moved events
+            if touch.phase == .moved {
+                let withinThrottle = lock.withLock { () -> Bool in
+                    guard let state = activeTouches[touchId] else { return false }
+                    return (now - state.lastEmittedTime) < minMoveInterval
+                }
+                if withinThrottle {
+                    continue
+                }
+            }
+
+            let targetWindow: UIWindow
+            if let existing = cachedTargetWindow {
+                targetWindow = existing
+            } else {
+                let resolved = WindowFilter.primaryAppWindow(in: window.windowScene?.windows ?? [window]) ?? window
+                cachedTargetWindow = resolved
+                targetWindow = resolved
+            }
+
+            let pointInTarget = window.convert(touch.location(in: window), to: targetWindow)
 
             processSingleTouch(
                 phase: touch.phase,
