@@ -184,6 +184,11 @@ Secara default, Session Replay beroperasi dalam **Buffer Mode** (`replaySampleRa
 * **Rate Limiting**: Maksimal 3 promosi per sesi dengan jeda minimal 60 detik antar pemicu.
 * **Full Replay**: Jika Anda ingin merekam seluruh sesi tanpa menunggu error, atur `replaySampleRate` (misal `0.1` untuk sampling 10% atau `1.0` untuk merekam 100% sesi penuh).
 
+> **Catatan Timeline & Jeda Background (Black Screen Gap):**
+> - Saat aplikasi berada di background, SDK menghentikan pengambilan screenshot untuk mencegah terminasi GPU iOS (`0xbaadca11`). Jika pengguna kembali ke aplikasi sebelum `sessionTimeout` (default 30 menit), sesi tetap dilanjutkan menggunakan *wall-clock timestamp* (`ts`) yang sebenarnya, sehingga akan terdapat jeda waktu kosong di antara frame sebelum dan sesudah background.
+> - **Mengapa SDK iOS tidak memotong/menggeser `ts` untuk menghilangkan jeda tersebut?** Setiap frame replay dan event telemetri memakai *wall-clock timestamp* yang sama. Jika SDK memundurkan/menggeser `ts` frame agar loncatan waktu (misal 5 menit) hilang, maka timeline video replay **tidak akan sinkron lagi** dengan timestamp **Error, Crash, Network, dan Breadcrumb** di dashboard (contoh: error terjadi pukul `10:05`, namun di timeline replay tercatat pukul `10:00`).
+> - **Penanganan yang disarankan:** Gunakan fitur *Skip Inactivity / Background Gap* di Web Player untuk melompati durasi kosong antar frame, atau perkecil `sessionTimeout` jika ingin memisahkan setiap jeda background menjadi sesi baru.
+
 ### 2. Pencatatan Breadcrumbs & User Identity
 
 ```swift
